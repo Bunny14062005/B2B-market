@@ -10,6 +10,8 @@ const router = express.Router();
 const isValidId = (id) =>
   /^[1-9]\d*$/.test(String(id)) && Number.isSafeInteger(Number(id));
 
+const isValidVendorId = (id) => isValidId(id);
+
 const handleError = (res, error) => {
   if (error.code === "ER_DUP_ENTRY") {
     return res.status(409).json({
@@ -37,69 +39,106 @@ const handleError = (res, error) => {
   });
 };
 
-const getCategoryVendorId = (req) => {
-  if (req.user.role === "vendor") {
-    return Number(req.user.vendor_id);
+const getVendorId = (req) => {
+  if (req.user.role !== "vendor") {
+    return null;
   }
 
-  return null;
+  const vendorId = Number(req.user.vendor_id);
+
+  return Number.isSafeInteger(vendorId) && vendorId > 0 ? vendorId : null;
 };
 
-const isValidVendorId = (id) => isValidId(id);
-
-// CREATE CATEGORY — ADMIN ONLY
-router.post("/", authenticateUser, authorizeRole("admin"), async (req, res) => {
-  try {
-    const { name, description = "", vendor_id } = req.body;
-
-    if (typeof name !== "string" || !name.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: "Category name is required",
-      });
-    }
-
-    if (typeof description !== "string") {
-      return res.status(400).json({
-        success: false,
-        message: "Description must be valid text",
-      });
-    }
-
-    if (!isValidVendorId(vendor_id)) {
-      return res.status(400).json({
-        success: false,
-        message: "A valid vendor must be selected",
-      });
-    }
-
-    const [vendors] = await pool.execute(
-      "SELECT vendor_id FROM vendors WHERE vendor_id = ? LIMIT 1",
-      [Number(vendor_id)],
-    );
-
-    if (vendors.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: "Vendor not found",
-      });
-    }
-
-    const category = await Category.create({
-      name: name.trim(),
-      description: description.trim(),
-      vendor_id: Number(vendor_id),
+const checkVendorAccount = (req, res) => {
+  if (req.user.role === "vendor" && getVendorId(req) === null) {
+    res.status(403).json({
+      success: false,
+      message: "Vendor account is not properly linked",
     });
 
-    return res.status(201).json({
-      success: true,
-      message: "Category created successfully",
-      category,
-    });
-  } catch (error) {
-    handleError(res, error);
+    return false;
   }
-});
+
+  return true;
+};
+
+const findLinkedProducts = async (categoryId) => {
+  const [products] = await pool.execute(
+    `SELECT product_id
+     FROM products
+     WHERE category_id = ?
+     LIMIT 1`,
+    [categoryId],
+  );
+
+  return products.length > 0;
+};
+
+// CREATE CATEGORY — ADMIN AND VENDOR
+router.post(
+  "/",
+  authenticateUser,
+  authorizeRole("admin", "vendor"),
+  async (req, res) => {
+    try {
+      if (!checkVendorAccount(req, res)) return;
+
+      const { name, description = "" } = req.body;
+
+      if (typeof name !== "string" || !name.trim()) {
+        return res.status(400).json({
+          success: false,
+          message: "Category name is required",
+        });
+      }
+
+      if (typeof description !== "string") {
+        return res.status(400).json({
+          success: false,
+          message: "Description must be valid text",
+        });
+      }
+
+      // Vendors can create categories only for themselves.
+      // Admins must select the vendor.
+      const vendorId =
+        req.user.role === "vendor" ? getVendorId(req) : req.body.vendor_id;
+
+      if (!isValidVendorId(vendorId)) {
+        return res.status(400).json({
+          success: false,
+          message: "A valid vendor must be selected",
+        });
+      }
+
+      const [vendors] = await pool.execute(
+        "SELECT vendor_id FROM vendors WHERE vendor_id = ? LIMIT 1",
+        [Number(vendorId)],
+      );
+
+      if (vendors.length === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Vendor not found",
+        });
+      }
+
+      const category = await Category.create({
+        name: name.trim(),
+        description: description.trim(),
+        vendor_id: Number(vendorId),
+      });
+
+      return res.status(201).json({
+        success: true,
+        message: "Category created successfully",
+        category,
+      });
+    } catch (error) {
+      handleError(res, error);
+    }
+  },
+);
 
 // GET CATEGORIES — ADMIN SEES ALL, VENDOR SEES OWN
 router.get(
@@ -108,18 +147,9 @@ router.get(
   authorizeRole("admin", "vendor"),
   async (req, res) => {
     try {
-      const vendorId = getCategoryVendorId(req);
+      if (!checkVendorAccount(req, res)) return;
 
-      if (
-        req.user.role === "vendor" &&
-        (!Number.isSafeInteger(vendorId) || vendorId <= 0)
-      ) {
-        return res.status(403).json({
-          success: false,
-          message: "Vendor account is not properly linked",
-        });
-      }
-
+      const vendorId = getVendorId(req);
       const categories = await Category.findAll(vendorId);
 
       return res.status(200).json({
@@ -140,6 +170,8 @@ router.get(
   authorizeRole("admin", "vendor"),
   async (req, res) => {
     try {
+      if (!checkVendorAccount(req, res)) return;
+
       const { id } = req.params;
 
       if (!isValidId(id)) {
@@ -160,7 +192,7 @@ router.get(
 
       if (
         req.user.role === "vendor" &&
-        Number(category.vendor_id) !== Number(req.user.vendor_id)
+        Number(category.vendor_id) !== getVendorId(req)
       ) {
         return res.status(404).json({
           success: false,
@@ -178,13 +210,15 @@ router.get(
   },
 );
 
-// UPDATE CATEGORY — ADMIN ONLY
+// UPDATE CATEGORY — ADMIN AND OWNER VENDOR
 router.put(
   "/:id",
   authenticateUser,
-  authorizeRole("admin"),
+  authorizeRole("admin", "vendor"),
   async (req, res) => {
     try {
+      if (!checkVendorAccount(req, res)) return;
+
       const { id } = req.params;
 
       if (!isValidId(id)) {
@@ -195,7 +229,6 @@ router.put(
       }
 
       const categoryId = Number(id);
-
       const existingCategory = await Category.findById(categoryId);
 
       if (!existingCategory) {
@@ -205,7 +238,18 @@ router.put(
         });
       }
 
-      const { name, description, vendor_id } = req.body;
+      // Vendors can update only their own categories.
+      if (
+        req.user.role === "vendor" &&
+        Number(existingCategory.vendor_id) !== getVendorId(req)
+      ) {
+        return res.status(404).json({
+          success: false,
+          message: "Category not found",
+        });
+      }
+
+      const { name, description } = req.body;
 
       const updatedName = name === undefined ? existingCategory.name : name;
 
@@ -213,9 +257,6 @@ router.put(
         description === undefined
           ? existingCategory.description || ""
           : description;
-
-      const updatedVendorId =
-        vendor_id === undefined ? existingCategory.vendor_id : vendor_id;
 
       if (typeof updatedName !== "string" || !updatedName.trim()) {
         return res.status(400).json({
@@ -231,36 +272,48 @@ router.put(
         });
       }
 
-      if (!isValidVendorId(updatedVendorId)) {
-        return res.status(400).json({
-          success: false,
-          message: "A valid vendor must be selected",
-        });
-      }
+      let updatedVendorId = Number(existingCategory.vendor_id);
 
-      const [vendors] = await pool.execute(
-        "SELECT vendor_id FROM vendors WHERE vendor_id = ? LIMIT 1",
-        [Number(updatedVendorId)],
-      );
+      // Only admins can change category ownership.
+      if (req.user.role === "admin") {
+        updatedVendorId =
+          req.body.vendor_id === undefined
+            ? updatedVendorId
+            : req.body.vendor_id;
 
-      if (vendors.length === 0) {
-        return res.status(404).json({
-          success: false,
-          message: "Vendor not found",
-        });
-      }
+        if (!isValidVendorId(updatedVendorId)) {
+          return res.status(400).json({
+            success: false,
+            message: "A valid vendor must be selected",
+          });
+        }
 
-      // PREVENT REASSIGNMENT WHEN PRODUCTS ARE LINKED
-      if (Number(updatedVendorId) !== Number(existingCategory.vendor_id)) {
-        const [linkedProducts] = await pool.execute(
-          `SELECT product_id
-           FROM products
-           WHERE category_id = ?
-           LIMIT 1`,
-          [categoryId],
+        const [vendors] = await pool.execute(
+          "SELECT vendor_id FROM vendors WHERE vendor_id = ? LIMIT 1",
+          [Number(updatedVendorId)],
         );
 
-        if (linkedProducts.length > 0) {
+        if (vendors.length === 0) {
+          return res.status(404).json({
+            success: false,
+            message: "Vendor not found",
+          });
+        }
+      } else if (req.body.vendor_id !== undefined) {
+        // Reject attempts by vendors to change category ownership.
+        if (Number(req.body.vendor_id) !== getVendorId(req)) {
+          return res.status(403).json({
+            success: false,
+            message: "You cannot change category ownership",
+          });
+        }
+      }
+
+      // Prevent reassignment when products are linked.
+      if (Number(updatedVendorId) !== Number(existingCategory.vendor_id)) {
+        const hasLinkedProducts = await findLinkedProducts(categoryId);
+
+        if (hasLinkedProducts) {
           return res.status(409).json({
             success: false,
             message:
@@ -286,13 +339,15 @@ router.put(
   },
 );
 
-// DELETE CATEGORY — ADMIN ONLY
+// DELETE CATEGORY — ADMIN AND OWNER VENDOR
 router.delete(
   "/:id",
   authenticateUser,
-  authorizeRole("admin"),
+  authorizeRole("admin", "vendor"),
   async (req, res) => {
     try {
+      if (!checkVendorAccount(req, res)) return;
+
       const { id } = req.params;
 
       if (!isValidId(id)) {
@@ -303,7 +358,6 @@ router.delete(
       }
 
       const categoryId = Number(id);
-
       const category = await Category.findById(categoryId);
 
       if (!category) {
@@ -313,15 +367,20 @@ router.delete(
         });
       }
 
-      const [linkedProducts] = await pool.execute(
-        `SELECT product_id
-         FROM products
-         WHERE category_id = ?
-         LIMIT 1`,
-        [categoryId],
-      );
+      // Vendors can delete only their own categories.
+      if (
+        req.user.role === "vendor" &&
+        Number(category.vendor_id) !== getVendorId(req)
+      ) {
+        return res.status(404).json({
+          success: false,
+          message: "Category not found",
+        });
+      }
 
-      if (linkedProducts.length > 0) {
+      const hasLinkedProducts = await findLinkedProducts(categoryId);
+
+      if (hasLinkedProducts) {
         return res.status(409).json({
           success: false,
           message:
