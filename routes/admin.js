@@ -1,13 +1,20 @@
 const express = require("express");
+const bcrypt = require("bcryptjs");
 
 const pool = require("../config/db");
-
 const authenticateUser = require("../middleware/auth");
 const authorizeRole = require("../middleware/authorizeRole");
 
 const router = express.Router();
 
 const handleError = (res, error) => {
+  if (error.code === "ER_DUP_ENTRY") {
+    return res.status(409).json({
+      success: false,
+      message: "An account with this email already exists",
+    });
+  }
+
   console.error(error);
 
   return res.status(500).json({
@@ -73,8 +80,91 @@ router.get(
   },
 );
 
+// CREATE ANOTHER ADMIN (ADMIN ONLY)
+router.post(
+  "/admin/admins",
+  authenticateUser,
+  authorizeRole("admin"),
+  async (req, res) => {
+    try {
+      const { name, email, password, phone } = req.body;
+
+      if (
+        typeof name !== "string" ||
+        typeof email !== "string" ||
+        typeof password !== "string" ||
+        typeof phone !== "string"
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Name, email, password and phone are required",
+        });
+      }
+
+      const cleanName = name.trim();
+      const cleanEmail = email.trim().toLowerCase();
+      const cleanPhone = phone.trim();
+
+      if (!cleanName || !cleanEmail || !cleanPhone) {
+        return res.status(400).json({
+          success: false,
+          message: "Fields cannot contain only spaces",
+        });
+      }
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return res.status(400).json({
+          success: false,
+          message: "Please provide a valid email address",
+        });
+      }
+
+      if (password.length < 8) {
+        return res.status(400).json({
+          success: false,
+          message: "Password must contain at least 8 characters",
+        });
+      }
+
+      const [existingUsers] = await pool.execute(
+        "SELECT user_id FROM users WHERE email = ? LIMIT 1",
+        [cleanEmail],
+      );
+
+      if (existingUsers.length > 0) {
+        return res.status(409).json({
+          success: false,
+          message: "An account with this email already exists",
+        });
+      }
+
+      const hashedPassword = await bcrypt.hash(password, 12);
+
+      const [result] = await pool.execute(
+        `INSERT INTO users
+          (name, email, password, phone, role, buyer_id, vendor_id)
+         VALUES (?, ?, ?, ?, 'admin', NULL, NULL)`,
+        [cleanName, cleanEmail, hashedPassword, cleanPhone],
+      );
+
+      return res.status(201).json({
+        success: true,
+        message: "Admin account created successfully",
+        admin: {
+          id: result.insertId,
+          name: cleanName,
+          email: cleanEmail,
+          phone: cleanPhone,
+          role: "admin",
+        },
+      });
+    } catch (error) {
+      return handleError(res, error);
+    }
+  },
+);
+
 // GET ALL USERS (ADMIN ONLY)
-// Optional filter: /api/admin/users?role=buyer
 router.get(
   "/admin/users",
   authenticateUser,
@@ -149,15 +239,24 @@ router.patch(
       const { isActive } = req.body;
 
       if (!Number.isSafeInteger(userId) || userId < 1) {
-        return res.status(400).json({ success: false, message: "Invalid user ID" });
+        return res.status(400).json({
+          success: false,
+          message: "Invalid user ID",
+        });
       }
 
       if (typeof isActive !== "boolean") {
-        return res.status(400).json({ success: false, message: "isActive must be true or false" });
+        return res.status(400).json({
+          success: false,
+          message: "isActive must be true or false",
+        });
       }
 
       if (userId === req.user.user_id && !isActive) {
-        return res.status(400).json({ success: false, message: "You cannot deactivate your own account" });
+        return res.status(400).json({
+          success: false,
+          message: "You cannot deactivate your own account",
+        });
       }
 
       const [result] = await pool.execute(
@@ -166,7 +265,10 @@ router.patch(
       );
 
       if (result.affectedRows === 0) {
-        return res.status(404).json({ success: false, message: "User not found" });
+        return res.status(404).json({
+          success: false,
+          message: "User not found",
+        });
       }
 
       return res.status(200).json({

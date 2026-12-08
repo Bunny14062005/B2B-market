@@ -21,9 +21,20 @@ const reviewRoutes = require("./routes/review");
 
 const app = express();
 
+const allowedOrigins = [
+  "http://localhost:3001",
+  "https://40z2tvs1-3001.inc1.devtunnels.ms",
+];
+
 app.use(
   cors({
-    origin: "http://localhost:3001",
+    origin: function (origin, callback) {
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+
+      return callback(new Error("Not allowed by CORS"));
+    },
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
   }),
